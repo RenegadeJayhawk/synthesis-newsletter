@@ -27,16 +27,47 @@ const nextConfig = {
   experimental: {
     scrollRestoration: true,
   },
+
+  // Required in Next.js 16 when custom webpack config is present.
+  // This keeps the app compatible with the default Turbopack runtime.
+  turbopack: {},
   
   // Compress responses
   compress: true,
   
   // Security headers
   async headers() {
+    const csp = [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' https://va.vercel-scripts.com https://*.vercel-insights.com",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob: https://images.unsplash.com https://via.placeholder.com",
+      "font-src 'self' data:",
+      "connect-src 'self' https://vitals.vercel-insights.com https://*.vercel-insights.com",
+      "frame-ancestors 'none'",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "script-src-attr 'none'",
+      "upgrade-insecure-requests",
+    ].join('; ');
+
     return [
       {
         source: '/(.*)',
         headers: [
+          {
+            key: 'Content-Security-Policy',
+            value: csp,
+          },
+          {
+            key: 'Strict-Transport-Security',
+            value: 'max-age=63072000; includeSubDomains; preload',
+          },
+          {
+            key: 'Permissions-Policy',
+            value: 'camera=(), geolocation=(), microphone=(), payment=(), browsing-topics=()',
+          },
           {
             key: 'X-Frame-Options',
             value: 'DENY',

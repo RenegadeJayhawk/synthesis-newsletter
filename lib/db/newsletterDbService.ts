@@ -1,7 +1,75 @@
 import { db, schema } from '@/db';
-import { eq, desc, inArray, or, ilike } from 'drizzle-orm';
+import { eq, desc, inArray, or, ilike, sql } from 'drizzle-orm';
 import type { Newsletter, NewNewsletter, Article, NewArticle, Subscriber } from '@/db/schema/newsletters';
 import type { ParsedNewsletter } from '@/types/newsletter';
+
+export type DatabaseHealthState = {
+  mode: 'postgres' | 'mock';
+  ready: boolean;
+  fallback: 'postgres' | 'in-memory';
+  configured: boolean;
+  checkedAt: string;
+};
+
+export type PersistenceProbe = {
+  configured: boolean;
+  reachable: boolean;
+  schemaReady: boolean;
+  ready: boolean;
+  checkedAt: string;
+};
+
+export async function withDatabaseRetry<T>(
+  operation: () => Promise<T>,
+  options: { retries?: number; delayMs?: number } = {}
+): Promise<T> {
+  const retries = options.retries ?? 3;
+  const delayMs = options.delayMs ?? 250;
+
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+
+      const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+      const isRetryable = [
+        'timeout',
+        'econnreset',
+        'connection',
+        'temporarily unavailable',
+        'busy',
+        'network',
+        'reset by peer',
+        'connection terminated',
+        'transient',
+        'retryable',
+      ].some((token) => message.includes(token));
+
+      if (!isRetryable || attempt >= retries) {
+        throw error;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'Database operation failed'));
+}
+
+export function getDatabaseHealth(): DatabaseHealthState {
+  const configured = Boolean(process.env.POSTGRES_URL && process.env.POSTGRES_URL.trim());
+
+  return {
+    mode: configured ? 'postgres' : 'mock',
+    ready: configured,
+    fallback: configured ? 'postgres' : 'in-memory',
+    configured,
+    checkedAt: new Date().toISOString(),
+  };
+}
 
 /**
  * Database service for newsletter operations
@@ -12,6 +80,56 @@ export class NewsletterDbService {
   private mockNewsletters: Newsletter[] = [];
   private mockArticles: Article[] = [];
   private mockSubscribers: Subscriber[] = [];
+
+  isPersistenceReady(): boolean {
+    return Boolean(process.env.POSTGRES_URL && process.env.POSTGRES_URL.trim());
+  }
+
+  /**
+   * Probe the production persistence dependency without exposing a database URL,
+   * raw driver error, table contents, or any other sensitive detail.
+   */
+  async probePersistence(): Promise<PersistenceProbe> {
+    const checkedAt = new Date().toISOString();
+
+    if (!this.isPersistenceReady()) {
+      return {
+        configured: false,
+        reachable: false,
+        schemaReady: false,
+        ready: false,
+        checkedAt,
+      };
+    }
+
+    try {
+      const result = await db.execute(sql`
+        SELECT
+          to_regclass('public.newsletters') AS newsletters,
+          to_regclass('public.articles') AS articles,
+          to_regclass('public.subscribers') AS subscribers
+      `);
+      const row = result.rows[0] as Record<string, string | null> | undefined;
+      const schemaReady = Boolean(row?.newsletters && row?.articles && row?.subscribers);
+
+      return {
+        configured: true,
+        reachable: true,
+        schemaReady,
+        ready: schemaReady,
+        checkedAt,
+      };
+    } catch (error) {
+      console.error('[Database] Storage readiness probe failed:', error);
+      return {
+        configured: true,
+        reachable: false,
+        schemaReady: false,
+        ready: false,
+        checkedAt,
+      };
+    }
+  }
 
   constructor() {
     if (this.isLocalMock) {
@@ -114,35 +232,35 @@ export class NewsletterDbService {
       return newsletter;
     }
 
-    // Insert newsletter
-    const [newsletter] = await db
-      .insert(schema.newsletters)
-      .values({
-        ...newsletterData,
-        overview: parsedData?.overview || null,
-      })
-      .returning();
+    return await withDatabaseRetry(async () => {
+      const [newsletter] = await db
+        .insert(schema.newsletters)
+        .values({
+          ...newsletterData,
+          overview: parsedData?.overview || null,
+        })
+        .returning();
 
-    // Insert articles if provided
-    if (parsedData?.articles && parsedData.articles.length > 0) {
-      const articlesData: NewArticle[] = parsedData.articles.map((article, index) => ({
-        newsletterId: newsletter.id,
-        title: article.title,
-        summary: article.summary,
-        content: article.content || article.summary,
-        category: article.category || 'General',
-        author: article.author || null,
-        publication: (article.metadata?.publication as string) || null,
-        imageUrl: article.imageUrl || null,
-        externalLink: article.sourceUrl || null,
-        position: index,
-        metadata: article.metadata ? JSON.parse(JSON.stringify(article.metadata)) : null,
-      }));
+      if (parsedData?.articles && parsedData.articles.length > 0) {
+        const articlesData: NewArticle[] = parsedData.articles.map((article, index) => ({
+          newsletterId: newsletter.id,
+          title: article.title,
+          summary: article.summary,
+          content: article.content || article.summary,
+          category: article.category || 'General',
+          author: article.author || null,
+          publication: (article.metadata?.publication as string) || null,
+          imageUrl: article.imageUrl || null,
+          externalLink: article.sourceUrl || null,
+          position: index,
+          metadata: article.metadata ? JSON.parse(JSON.stringify(article.metadata)) : null,
+        }));
 
-      await db.insert(schema.articles).values(articlesData);
-    }
+        await db.insert(schema.articles).values(articlesData);
+      }
 
-    return newsletter;
+      return newsletter;
+    });
   }
 
   /**
@@ -167,27 +285,29 @@ export class NewsletterDbService {
       };
     }
 
-    const newsletters = await db
-      .select()
-      .from(schema.newsletters)
-      .orderBy(desc(schema.newsletters.generatedAt))
-      .limit(1);
+    return await withDatabaseRetry(async () => {
+      const newsletters = await db
+        .select()
+        .from(schema.newsletters)
+        .orderBy(desc(schema.newsletters.generatedAt))
+        .limit(1);
 
-    if (newsletters.length === 0) {
-      return null;
-    }
+      if (newsletters.length === 0) {
+        return null;
+      }
 
-    const newsletter = newsletters[0];
-    const articles = await db
-      .select()
-      .from(schema.articles)
-      .where(eq(schema.articles.newsletterId, newsletter.id))
-      .orderBy(schema.articles.position);
+      const newsletter = newsletters[0];
+      const articles = await db
+        .select()
+        .from(schema.articles)
+        .where(eq(schema.articles.newsletterId, newsletter.id))
+        .orderBy(schema.articles.position);
 
-    return {
-      ...newsletter,
-      articles,
-    };
+      return {
+        ...newsletter,
+        articles,
+      };
+    });
   }
 
   /**
@@ -209,27 +329,29 @@ export class NewsletterDbService {
       };
     }
 
-    const newsletters = await db
-      .select()
-      .from(schema.newsletters)
-      .where(eq(schema.newsletters.id, id))
-      .limit(1);
+    return await withDatabaseRetry(async () => {
+      const newsletters = await db
+        .select()
+        .from(schema.newsletters)
+        .where(eq(schema.newsletters.id, id))
+        .limit(1);
 
-    if (newsletters.length === 0) {
-      return null;
-    }
+      if (newsletters.length === 0) {
+        return null;
+      }
 
-    const newsletter = newsletters[0];
-    const articles = await db
-      .select()
-      .from(schema.articles)
-      .where(eq(schema.articles.newsletterId, newsletter.id))
-      .orderBy(schema.articles.position);
+      const newsletter = newsletters[0];
+      const articles = await db
+        .select()
+        .from(schema.articles)
+        .where(eq(schema.articles.newsletterId, newsletter.id))
+        .orderBy(schema.articles.position);
 
-    return {
-      ...newsletter,
-      articles,
-    };
+      return {
+        ...newsletter,
+        articles,
+      };
+    });
   }
 
   /**
@@ -425,6 +547,24 @@ export class NewsletterDbService {
       console.error(`Error adding subscriber "${cleanEmail}":`, error);
       throw error;
     }
+  }
+
+  /**
+   * List active subscribers (those who have not unsubscribed).
+   * Used for email delivery of generated newsletters.
+   */
+  async listSubscribers(limit: number = 1000): Promise<Subscriber[]> {
+    if (this.isLocalMock) {
+      return this.mockSubscribers
+        .filter((s) => !s.unsubscribedAt)
+        .slice(0, limit);
+    }
+
+    return await db
+      .select()
+      .from(schema.subscribers)
+      .where(sql`${schema.subscribers.unsubscribedAt} IS NULL`)
+      .limit(limit);
   }
 
   /**

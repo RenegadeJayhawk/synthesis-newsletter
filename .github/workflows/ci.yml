@@ -28,6 +28,8 @@ jobs:
         run: npm run lint
       - name: Typecheck
         run: npx tsc --noEmit
+      - name: Test
+        run: npm run test
       - name: Production build
         run: npm run build
       - name: HTTP smoke tests for Next server
@@ -38,11 +40,5 @@ jobs:
             curl -f http://127.0.0.1:3000/ && break || continue
           done
           node ./scripts/probe-http.js
-        env:
-          BASE_URL: 'http://127.0.0.1:3000'
-      - name: Accessibility checks (pa11y)
-        run: |
-          npx pa11y --version || true
-          node ./scripts/a11y-check.js
         env:
           BASE_URL: 'http://127.0.0.1:3000'

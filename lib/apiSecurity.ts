@@ -31,8 +31,11 @@ function getClientIp(request: Request): string {
 }
 
 function secureEquals(left: string, right: string): boolean {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
+  const normalizedLeft = left.trim();
+  const normalizedRight = right.trim();
+
+  const leftBuffer = Buffer.from(normalizedLeft);
+  const rightBuffer = Buffer.from(normalizedRight);
 
   if (leftBuffer.length !== rightBuffer.length) {
     return false;
@@ -124,9 +127,68 @@ export function validateSecretValue(providedValue: string, envVarName: string): 
     return 'missing';
   }
 
-  if (!providedValue || !secureEquals(providedValue, expectedValue)) {
+  const normalizedProvidedValue = providedValue.trim();
+  const normalizedExpectedValue = expectedValue.trim();
+
+  if (!normalizedProvidedValue || !secureEquals(normalizedProvidedValue, normalizedExpectedValue)) {
     return 'invalid';
   }
 
   return 'ok';
+}
+
+export function requireApiSecret(
+  request: Request,
+  envVarNames: string | string[]
+): NextResponse | null {
+  const envVars = Array.isArray(envVarNames) ? envVarNames : [envVarNames];
+  const configuredSecrets = envVars
+    .map((name) => process.env[name]?.trim())
+    .filter((val): val is string => Boolean(val));
+
+  if (configuredSecrets.length === 0) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: 'Service unavailable.',
+      },
+      { status: 503 }
+    );
+  }
+
+  let token: string | null = null;
+  const authHeader = request.headers.get('authorization') || '';
+  const bearerPrefix = 'Bearer ';
+
+  if (authHeader.startsWith(bearerPrefix)) {
+    token = authHeader.slice(bearerPrefix.length).trim();
+  } else {
+    const apiKey = request.headers.get('x-api-key');
+    if (apiKey) {
+      token = apiKey.trim();
+    }
+  }
+
+  if (!token) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: 'Unauthorized.',
+      },
+      { status: 401 }
+    );
+  }
+
+  const isValid = configuredSecrets.some((secret) => secureEquals(token!, secret));
+  if (!isValid) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: 'Unauthorized.',
+      },
+      { status: 401 }
+    );
+  }
+
+  return null;
 }
